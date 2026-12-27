@@ -36,6 +36,12 @@
 #include <cstring>
 #include <vector>
 
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+#include <immintrin.h>
+#elif !defined(__CUDA_ARCH__) && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 // HOW THE CHANNELS ARE SPREAD OVER FILES. BC5 is the widest block format that carries independent UNORM channels, so a
 // level-0 plane of more than two channels needs two of them. The split is by channel count and nothing else:
 //
@@ -89,14 +95,80 @@ inline void bc4_pack(int r0, int r1, const int sel[16], uint8_t out[8])
         out[2 + i] = (uint8_t)(bits >> (8 * i));
 }
 
+namespace bc_pack_detail
+{
+template <int Levels>
+struct TargetLut
+{
+    float v[Levels + 1];
+    constexpr TargetLut() : v{}
+    {
+        for (int k = 0; k <= Levels; k++)
+            v[k] = (float)k * 255.0f / (float)Levels;
+    }
+};
+
+struct Div7Lut
+{
+    float v[1786];
+    constexpr Div7Lut() : v{}
+    {
+        for (int i = 0; i <= 1785; i++)
+            v[i] = (float)i / 7.0f;
+    }
+};
+
+inline constexpr TargetLut<31> kTargetLut5{};
+inline constexpr TargetLut<63> kTargetLut6{};
+inline constexpr TargetLut<127> kTargetLut7{};
+inline constexpr Div7Lut kDiv7Lut{};
+
+// Pack 8 selector bytes (each in 0..7) into 24 LSB-first bits in 6 bitwise ops.
+inline uint64_t pack3_8_swar(uint64_t x)
+{
+    uint64_t t = (x | (x >> 5)) & 0x003F003F003F003FULL;
+    t = (t | (t >> 10)) & 0x00000FFF00000FFFULL;
+    return (t | (t >> 20)) & 0x00FFFFFFULL;
+}
+
+// Exact integer equivalent of std::lround(k * 255.0 / ((1 << bits) - 1)) for bits in 4..8,
+// since levels = 2^bits - 1 is always odd (no exact half-integer quotients exist).
+inline void ep_from_minmax(int bits, int kmin, int kmax, int& r0, int& r1)
+{
+    switch (bits)
+    {
+    case 8:
+        r0 = kmax;
+        r1 = kmin;
+        return;
+    case 4:
+        r0 = kmax * 17;
+        r1 = kmin * 17;
+        return;
+    case 5:
+        r0 = (kmax * 255 + 15) / 31;
+        r1 = (kmin * 255 + 15) / 31;
+        return;
+    case 6:
+        r0 = (kmax * 255 + 31) / 63;
+        r1 = (kmin * 255 + 31) / 63;
+        return;
+    default:
+        r0 = (kmax * 255 + 63) / 127;
+        r1 = (kmin * 255 + 63) / 127;
+        return;
+    }
+}
+}   // namespace bc_pack_detail
+
 // One 4x4 block of one channel, row-major, the caller having clamped the edges: sixteen bytes each holding an index of
 // `bits` bits with its bits replicated over the byte. Returns the squared error in byte units against the exact index
 // values, which is zero at 1-3 bits by the relabelling above.
 inline double bc4_encode_block(const uint8_t v[16], int bits, uint8_t out[8])
 {
-    int sel[16];
     if (bits <= 3)
     {
+        int sel[16];
         int r0 = 0, r1 = 0;
         if (bits == 3)
         {
@@ -133,38 +205,291 @@ inline double bc4_encode_block(const uint8_t v[16], int bits, uint8_t out[8])
         return 0.0;
     }
 
-    const int levels = (1 << bits) - 1;
-    int kmin = levels, kmax = 0;
-    for (int t = 0; t < 16; t++)
+    const int shift = 8 - bits;
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+    __m128i vb = _mm_loadu_si128((const __m128i*)v);
+    if (shift > 0)
     {
-        const int k = v[t] >> (8 - bits);
+        const uint8_t mask = (uint8_t)(0xFFu >> shift);
+        vb = _mm_and_si128(_mm_srli_epi16(vb, shift), _mm_set1_epi8((char)mask));
+    }
+    __m128i mn = vb, mx = vb;
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 8));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 2));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 1));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 8));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 4));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 2));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 1));
+    int r0 = 0, r1 = 0;
+    bc_pack_detail::ep_from_minmax(bits, _mm_cvtsi128_si32(mn) & 0xFF, _mm_cvtsi128_si32(mx) & 0xFF, r0, r1);
+    if (r0 == r1)
+    {
+        const uint64_t block = (uint64_t)(uint8_t)r0 | ((uint64_t)(uint8_t)r1 << 8);
+        std::memcpy(out, &block, 8);
+        return 0.0;   // a flat block: palette entry 0 is the value itself
+    }
+
+    const int d = r0 - r1;
+    const int b7 = 7 * r0;
+    const __m256 vp[8] = {
+        _mm256_set1_ps((float)r0),
+        _mm256_set1_ps((float)r1),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - d]),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 2 * d]),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 3 * d]),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 4 * d]),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 5 * d]),
+        _mm256_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 6 * d]),
+    };
+
+    __m256 vt0, vt1;
+    if (bits == 8)
+    {
+        vt0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(vb));
+        vt1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(vb, 8)));
+    }
+    else if (bits == 4)
+    {
+        const __m256 s17 = _mm256_set1_ps(17.0f);
+        vt0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(vb)), s17);
+        vt1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(vb, 8))), s17);
+    }
+    else
+    {
+        const float* lut =
+            (bits == 5) ? bc_pack_detail::kTargetLut5.v
+                        : ((bits == 6) ? bc_pack_detail::kTargetLut6.v : bc_pack_detail::kTargetLut7.v);
+        vt0 = _mm256_i32gather_ps(lut, _mm256_cvtepu8_epi32(vb), 4);
+        vt1 = _mm256_i32gather_ps(lut, _mm256_cvtepu8_epi32(_mm_srli_si128(vb, 8)), 4);
+    }
+
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 bd0 = _mm256_and_ps(_mm256_sub_ps(vp[0], vt0), absmask);
+    __m256 bd1 = _mm256_and_ps(_mm256_sub_ps(vp[0], vt1), absmask);
+    __m256 bs0 = _mm256_setzero_ps();
+    __m256 bs1 = _mm256_setzero_ps();
+    for (int i = 1; i < 8; i++)
+    {
+        const __m256 vi = _mm256_castsi256_ps(_mm256_set1_epi32(i));
+        const __m256 d0 = _mm256_and_ps(_mm256_sub_ps(vp[i], vt0), absmask);
+        const __m256 d1 = _mm256_and_ps(_mm256_sub_ps(vp[i], vt1), absmask);
+        const __m256 m0 = _mm256_cmp_ps(d0, bd0, _CMP_LT_OQ);
+        const __m256 m1 = _mm256_cmp_ps(d1, bd1, _CMP_LT_OQ);
+        bd0 = _mm256_min_ps(d0, bd0);
+        bd1 = _mm256_min_ps(d1, bd1);
+        bs0 = _mm256_blendv_ps(bs0, vi, m0);
+        bs1 = _mm256_blendv_ps(bs1, vi, m1);
+    }
+
+    const __m128i s0_lo = _mm256_castsi256_si128(_mm256_castps_si256(bs0));
+    const __m128i s0_hi = _mm256_extracti128_si256(_mm256_castps_si256(bs0), 1);
+    const __m128i s1_lo = _mm256_castsi256_si128(_mm256_castps_si256(bs1));
+    const __m128i s1_hi = _mm256_extracti128_si256(_mm256_castps_si256(bs1), 1);
+    const __m128i s8 = _mm_packus_epi16(_mm_packs_epi32(s0_lo, s0_hi), _mm_packs_epi32(s1_lo, s1_hi));
+    const uint64_t lo24 = bc_pack_detail::pack3_8_swar((uint64_t)_mm_cvtsi128_si64(s8));
+    const uint64_t hi24 = bc_pack_detail::pack3_8_swar((uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(s8, 8)));
+    const uint64_t block = (uint64_t)(uint8_t)r0 | ((uint64_t)(uint8_t)r1 << 8) | (lo24 << 16) | (hi24 << 40);
+    std::memcpy(out, &block, 8);
+
+    double err = 0.0;
+    alignas(32) double sq[4];
+    __m256d dlo = _mm256_cvtps_pd(_mm256_castps256_ps128(bd0));
+    _mm256_store_pd(sq, _mm256_mul_pd(dlo, dlo));
+    err += sq[0];
+    err += sq[1];
+    err += sq[2];
+    err += sq[3];
+    __m256d dhi = _mm256_cvtps_pd(_mm256_extractf128_ps(bd0, 1));
+    _mm256_store_pd(sq, _mm256_mul_pd(dhi, dhi));
+    err += sq[0];
+    err += sq[1];
+    err += sq[2];
+    err += sq[3];
+    dlo = _mm256_cvtps_pd(_mm256_castps256_ps128(bd1));
+    _mm256_store_pd(sq, _mm256_mul_pd(dlo, dlo));
+    err += sq[0];
+    err += sq[1];
+    err += sq[2];
+    err += sq[3];
+    dhi = _mm256_cvtps_pd(_mm256_extractf128_ps(bd1, 1));
+    _mm256_store_pd(sq, _mm256_mul_pd(dhi, dhi));
+    err += sq[0];
+    err += sq[1];
+    err += sq[2];
+    err += sq[3];
+    return err;
+#elif !defined(__CUDA_ARCH__) && defined(__SSE2__)
+    __m128i vb = _mm_loadu_si128((const __m128i*)v);
+    if (shift > 0)
+    {
+        const uint8_t mask = (uint8_t)(0xFFu >> shift);
+        vb = _mm_and_si128(_mm_srli_epi16(vb, shift), _mm_set1_epi8((char)mask));
+    }
+    __m128i mn = vb, mx = vb;
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 8));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 2));
+    mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 1));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 8));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 4));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 2));
+    mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 1));
+    int r0 = 0, r1 = 0;
+    bc_pack_detail::ep_from_minmax(bits, _mm_cvtsi128_si32(mn) & 0xFF, _mm_cvtsi128_si32(mx) & 0xFF, r0, r1);
+    if (r0 == r1)
+    {
+        const uint64_t block = (uint64_t)(uint8_t)r0 | ((uint64_t)(uint8_t)r1 << 8);
+        std::memcpy(out, &block, 8);
+        return 0.0;   // a flat block: palette entry 0 is the value itself
+    }
+
+    const int d = r0 - r1;
+    const int b7 = 7 * r0;
+    const __m128 vp[8] = {
+        _mm_set1_ps((float)r0),
+        _mm_set1_ps((float)r1),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - d]),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 2 * d]),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 3 * d]),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 4 * d]),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 5 * d]),
+        _mm_set1_ps(bc_pack_detail::kDiv7Lut.v[b7 - 6 * d]),
+    };
+
+    __m128 vt0, vt1, vt2, vt3;
+    if (bits == 8 || bits == 4)
+    {
+        const __m128i z = _mm_setzero_si128();
+        const __m128i lo16 = _mm_unpacklo_epi8(vb, z);
+        const __m128i hi16 = _mm_unpackhi_epi8(vb, z);
+        vt0 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(lo16, z));
+        vt1 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(lo16, z));
+        vt2 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(hi16, z));
+        vt3 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(hi16, z));
+        if (bits == 4)
+        {
+            const __m128 s17 = _mm_set1_ps(17.0f);
+            vt0 = _mm_mul_ps(vt0, s17);
+            vt1 = _mm_mul_ps(vt1, s17);
+            vt2 = _mm_mul_ps(vt2, s17);
+            vt3 = _mm_mul_ps(vt3, s17);
+        }
+    }
+    else
+    {
+        alignas(16) uint8_t ks[16];
+        _mm_store_si128((__m128i*)ks, vb);
+        const float* lut =
+            (bits == 5) ? bc_pack_detail::kTargetLut5.v
+                        : ((bits == 6) ? bc_pack_detail::kTargetLut6.v : bc_pack_detail::kTargetLut7.v);
+        vt0 = _mm_setr_ps(lut[ks[0]], lut[ks[1]], lut[ks[2]], lut[ks[3]]);
+        vt1 = _mm_setr_ps(lut[ks[4]], lut[ks[5]], lut[ks[6]], lut[ks[7]]);
+        vt2 = _mm_setr_ps(lut[ks[8]], lut[ks[9]], lut[ks[10]], lut[ks[11]]);
+        vt3 = _mm_setr_ps(lut[ks[12]], lut[ks[13]], lut[ks[14]], lut[ks[15]]);
+    }
+
+    const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    __m128 bd0 = _mm_and_ps(_mm_sub_ps(vp[0], vt0), absmask);
+    __m128 bd1 = _mm_and_ps(_mm_sub_ps(vp[0], vt1), absmask);
+    __m128 bd2 = _mm_and_ps(_mm_sub_ps(vp[0], vt2), absmask);
+    __m128 bd3 = _mm_and_ps(_mm_sub_ps(vp[0], vt3), absmask);
+    __m128i bs0 = _mm_setzero_si128();
+    __m128i bs1 = _mm_setzero_si128();
+    __m128i bs2 = _mm_setzero_si128();
+    __m128i bs3 = _mm_setzero_si128();
+    for (int i = 1; i < 8; i++)
+    {
+        const __m128i vi = _mm_set1_epi32(i);
+        const __m128 d0 = _mm_and_ps(_mm_sub_ps(vp[i], vt0), absmask);
+        const __m128 d1 = _mm_and_ps(_mm_sub_ps(vp[i], vt1), absmask);
+        const __m128 d2 = _mm_and_ps(_mm_sub_ps(vp[i], vt2), absmask);
+        const __m128 d3 = _mm_and_ps(_mm_sub_ps(vp[i], vt3), absmask);
+        const __m128i m0 = _mm_castps_si128(_mm_cmplt_ps(d0, bd0));
+        const __m128i m1 = _mm_castps_si128(_mm_cmplt_ps(d1, bd1));
+        const __m128i m2 = _mm_castps_si128(_mm_cmplt_ps(d2, bd2));
+        const __m128i m3 = _mm_castps_si128(_mm_cmplt_ps(d3, bd3));
+        bd0 = _mm_min_ps(d0, bd0);
+        bd1 = _mm_min_ps(d1, bd1);
+        bd2 = _mm_min_ps(d2, bd2);
+        bd3 = _mm_min_ps(d3, bd3);
+        bs0 = _mm_or_si128(_mm_and_si128(m0, vi), _mm_andnot_si128(m0, bs0));
+        bs1 = _mm_or_si128(_mm_and_si128(m1, vi), _mm_andnot_si128(m1, bs1));
+        bs2 = _mm_or_si128(_mm_and_si128(m2, vi), _mm_andnot_si128(m2, bs2));
+        bs3 = _mm_or_si128(_mm_and_si128(m3, vi), _mm_andnot_si128(m3, bs3));
+    }
+
+    const __m128i s8 = _mm_packus_epi16(_mm_packs_epi32(bs0, bs1), _mm_packs_epi32(bs2, bs3));
+    const uint64_t lo24 = bc_pack_detail::pack3_8_swar((uint64_t)_mm_cvtsi128_si64(s8));
+    const uint64_t hi24 = bc_pack_detail::pack3_8_swar((uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(s8, 8)));
+    const uint64_t block = (uint64_t)(uint8_t)r0 | ((uint64_t)(uint8_t)r1 << 8) | (lo24 << 16) | (hi24 << 40);
+    std::memcpy(out, &block, 8);
+
+    double err = 0.0;
+    const __m128 bds[4] = { bd0, bd1, bd2, bd3 };
+    for (int g = 0; g < 4; g++)
+    {
+        const __m128d lo = _mm_cvtps_pd(bds[g]);
+        const __m128d sqlo = _mm_mul_pd(lo, lo);
+        err += _mm_cvtsd_f64(sqlo);
+        err += _mm_cvtsd_f64(_mm_unpackhi_pd(sqlo, sqlo));
+        const __m128d hi = _mm_cvtps_pd(_mm_movehl_ps(bds[g], bds[g]));
+        const __m128d sqhi = _mm_mul_pd(hi, hi);
+        err += _mm_cvtsd_f64(sqhi);
+        err += _mm_cvtsd_f64(_mm_unpackhi_pd(sqhi, sqhi));
+    }
+    return err;
+#else
+    uint8_t ks[16];
+    int kmin = v[0] >> shift, kmax = kmin;
+    ks[0] = (uint8_t)kmin;
+    for (int t = 1; t < 16; t++)
+    {
+        const int k = v[t] >> shift;
+        ks[t] = (uint8_t)k;
         kmin = std::min(kmin, k);
         kmax = std::max(kmax, k);
     }
-    // The high endpoint first, which selects the eight-value mode.
-    const int r0 = (int)std::lround(kmax * 255.0 / levels);
-    const int r1 = (int)std::lround(kmin * 255.0 / levels);
+    int r0 = 0, r1 = 0;
+    bc_pack_detail::ep_from_minmax(bits, kmin, kmax, r0, r1);
     if (r0 == r1)
     {
-        for (int t = 0; t < 16; t++)
-            sel[t] = 0;
-        bc4_pack(r0, r1, sel, out);
+        out[0] = (uint8_t)r0;
+        out[1] = (uint8_t)r1;
+        for (int i = 2; i < 8; i++)
+            out[i] = 0;
         return 0.0;   // a flat block: palette entry 0 is the value itself
     }
-    float p[8];
-    bc4_palette(r0, r1, p);
+    const int d = r0 - r1;
+    const int b7 = 7 * r0;
+    const float p[8] = {
+        (float)r0,
+        (float)r1,
+        bc_pack_detail::kDiv7Lut.v[b7 - d],
+        bc_pack_detail::kDiv7Lut.v[b7 - 2 * d],
+        bc_pack_detail::kDiv7Lut.v[b7 - 3 * d],
+        bc_pack_detail::kDiv7Lut.v[b7 - 4 * d],
+        bc_pack_detail::kDiv7Lut.v[b7 - 5 * d],
+        bc_pack_detail::kDiv7Lut.v[b7 - 6 * d],
+    };
+    const float* lut =
+        (bits == 5) ? bc_pack_detail::kTargetLut5.v
+                    : ((bits == 6) ? bc_pack_detail::kTargetLut6.v : bc_pack_detail::kTargetLut7.v);
+    int sel[16];
     double err = 0.0;
     for (int t = 0; t < 16; t++)
     {
-        const float target = (float)(v[t] >> (8 - bits)) * 255.0f / (float)levels;
+        const float target =
+            (bits == 8) ? (float)ks[t] : ((bits == 4) ? (float)(ks[t] * 17) : lut[ks[t]]);
         int best = 0;
-        float best_d = 1e30f;
-        for (int i = 0; i < 8; i++)
+        float best_d = std::fabs(p[0] - target);
+        for (int i = 1; i < 8; i++)
         {
-            const float d = std::fabs(p[i] - target);
-            if (d < best_d)
+            const float dist = std::fabs(p[i] - target);
+            if (dist < best_d)
             {
-                best_d = d;
+                best_d = dist;
                 best = i;
             }
         }
@@ -173,6 +498,7 @@ inline double bc4_encode_block(const uint8_t v[16], int bits, uint8_t out[8])
     }
     bc4_pack(r0, r1, sel, out);
     return err;
+#endif
 }
 
 // The decode of one BC4 block into sixteen float values, the palette evaluated as a decoder evaluates it.
